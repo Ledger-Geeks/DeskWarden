@@ -18,7 +18,8 @@ import {
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
-import { appUrl, decide, navigate, RANGES, type LiveData, type LiveRun, type RangeLabel } from "./api";
+import { selectedCall } from "./logic";
+import { appUrl, decide, navigate, RANGES, type LiveCall, type LiveData, type LiveRun, type RangeLabel } from "./api";
 import {
   capitalize,
   clock,
@@ -142,6 +143,8 @@ export function DashboardPreview({
   const [refreshedAt, setRefreshedAt] = useState("Just now");
   const [notice, setNotice] = useState("");
   const [decisionStatus, setDecisionStatus] = useState<DecisionStatus>("Waiting");
+  // Held by id: new calls land on top of the queue, so a position would point at a different call a moment later.
+  const [selectedId, setSelectedId] = useState<number | null>(null);
 
   useEffect(() => {
     if (!notice) return;
@@ -158,11 +161,11 @@ export function DashboardPreview({
 
   async function handleDecision(status: DecisionStatus) {
     if (live) {
-      const call = live.queue[0];
-      if (!call) return setNotice("No pending tool call to decide");
+      const call = selectedCall(live.queue, selectedId);
+      if (!call) return setNotice("Select a call in the queue first");
       try {
         await decide(call.id, status.toLowerCase());
-        setNotice(`${call.tool} marked as ${status.toLowerCase()}`);
+        setNotice(`${call.tool} #${call.id} marked as ${status.toLowerCase()}`);
       } catch (error) {
         setNotice((error as Error).message);
       }
@@ -205,6 +208,11 @@ export function DashboardPreview({
               decisionStatus={decisionStatus}
               onDecision={handleDecision}
               live={live}
+              selectedId={selectedId}
+              onSelect={(id) => {
+                setSelectedId(id);
+                setActiveView("approvals");
+              }}
               go={setActiveView}
               notify={setNotice}
             />
@@ -358,6 +366,8 @@ function DashboardContent({
   decisionStatus,
   onDecision,
   live,
+  selectedId,
+  onSelect,
   go,
   notify,
 }: {
@@ -365,6 +375,8 @@ function DashboardContent({
   decisionStatus: DecisionStatus;
   onDecision: (status: DecisionStatus) => void;
   live: LiveData | null;
+  selectedId: number | null;
+  onSelect: (id: number) => void;
   go: (view: DashboardView) => void;
   notify: (message: string) => void;
 }) {
@@ -375,7 +387,7 @@ function DashboardContent({
   if (activeView === "overview") {
     return (
       <div className="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-2 xl:grid-cols-12">
-        <ApprovalQueue live={live} onOpen={link("approvals")} className="xl:col-span-5" />
+        <ApprovalQueue live={live} limit={6} onSelect={onSelect} onOpen={link("approvals")} className="xl:col-span-5" />
         <RunTimeline live={live} onOpen={link("agents")} className="xl:col-span-4" />
         <RiskPanel live={live} onOpen={link("risk")} className="xl:col-span-3" />
         <AuditLogs live={live} onOpen={link("audit")} className="xl:col-span-5" />
@@ -460,8 +472,8 @@ function DashboardContent({
             : [["Pending", "23"], ["SLA breach", "2"], ["Approved", "96%"]]
         }
       >
-        <ApprovalQueue live={live} />
-        <ApprovalDecisionPanel decisionStatus={decisionStatus} onDecision={onDecision} live={live} />
+        <ApprovalQueue live={live} selectedId={selectedId} onSelect={onSelect} />
+        <ApprovalDecisionPanel decisionStatus={decisionStatus} onDecision={onDecision} live={live} call={live ? selectedCall(live.queue, selectedId) : undefined} />
       </ViewShell>
     );
   }
@@ -470,7 +482,11 @@ function DashboardContent({
     <ViewShell
       title="Risk command center"
       copy="Understand why a run is risky before it touches sensitive tools or data."
-      stats={[["Risk score", "56"], ["Critical tools", "4"], ["Incidents", "7"]]}
+      stats={
+        live
+          ? [["Risk score", String(live.risk.score)], ["Critical tools", String(live.risk.criticalTools)], ["Incidents", String(live.risk.incidents)]]
+          : [["Risk score", "56"], ["Critical tools", "4"], ["Incidents", "7"]]
+      }
     >
       <RiskPanel live={live} />
       <RiskFactorsPanel live={live} />
@@ -579,27 +595,61 @@ function ToolGlyph({ tool, blocked }: { tool: string; blocked: boolean }) {
   return <Icon className="h-4 w-4" />;
 }
 
-function ApprovalQueue({ live, onOpen, className = "" }: { live: LiveData | null; onOpen?: Open; className?: string }) {
-  const rows = live ? live.queue.map((call) => [call.tool, call.agent, capitalize(call.status), timeAgo(call.created_at)]) : approvals;
+function ApprovalQueue({
+  live,
+  limit,
+  selectedId = null,
+  onSelect,
+  onOpen,
+  className = "",
+}: {
+  live: LiveData | null;
+  limit?: number;
+  selectedId?: number | null;
+  onSelect: (id: number) => void;
+  onOpen?: Open;
+  className?: string;
+}) {
+  const rows = live
+    ? live.queue.slice(0, limit).map((call) => ({ id: call.id, tool: call.tool, agent: call.agent, status: capitalize(call.status), time: timeAgo(call.created_at) }))
+    : approvals.map(([tool, agent, status, time]) => ({ id: null, tool, agent, status, time }));
   return (
     <Panel title="Approval Queue" action="View all" actionTip="Open the approval center." onAction={onOpen} className={`scroll-mt-24 ${className}`} id="approval-queue">
-      <div className="space-y-2">
+      <div className={`space-y-2 ${limit ? "" : "max-h-[26rem] overflow-y-auto"}`}>
         {live && rows.length === 0 ? <EmptyState>No pending tool calls. Approval-gated calls from agents appear here.</EmptyState> : null}
-        {rows.map(([tool, agent, status, time], index) => (
-          <div key={index} className="grid grid-cols-[30px_1fr_auto] items-center gap-3 rounded-xl border border-white/[0.06] bg-raised px-2.5 py-2">
-            <div className={`grid h-[30px] w-[30px] place-items-center rounded-full ring-1 ring-inset ${status === "Blocked" ? "bg-danger/10 text-danger ring-danger/30" : "bg-brand/10 text-brand ring-brand/20"}`}>
-              <ToolGlyph tool={tool} blocked={status === "Blocked"} />
-            </div>
-            <div className="min-w-0">
-              <div className="truncate font-mono text-[11.5px] text-ink">{tool}</div>
-              <div className="truncate text-[11px] text-ink/55">Agent: {agent}</div>
-            </div>
-            <div className="text-right">
-              <StatusChip status={status} />
-              <div className="mt-1 font-mono text-[9.5px] text-ink/55">{time}</div>
-            </div>
-          </div>
-        ))}
+        {rows.map(({ id, tool, agent, status, time }, index) => {
+          const box = "grid w-full grid-cols-[30px_1fr_auto] items-center gap-3 rounded-xl border bg-raised px-2.5 py-2 text-left";
+          const content = (
+            <>
+              <div className={`grid h-[30px] w-[30px] place-items-center rounded-full ring-1 ring-inset ${status === "Blocked" ? "bg-danger/10 text-danger ring-danger/30" : "bg-brand/10 text-brand ring-brand/20"}`}>
+                <ToolGlyph tool={tool} blocked={status === "Blocked"} />
+              </div>
+              <div className="min-w-0">
+                <div className="truncate font-mono text-[11.5px] text-ink">
+                  {tool}
+                  {id === null ? null : <span className="text-ink/55"> #{id}</span>}
+                </div>
+                <div className="truncate text-[11px] text-ink/55">Agent: {agent}</div>
+              </div>
+              <div className="text-right">
+                <StatusChip status={status} />
+                <div className="mt-1 font-mono text-[9.5px] text-ink/55">{time}</div>
+              </div>
+            </>
+          );
+          if (id === null) return <div key={index} className={`${box} border-white/[0.06]`}>{content}</div>;
+          return (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={id === selectedId}
+              onClick={() => onSelect(id)}
+              className={`${box} transition ${id === selectedId ? "border-brand/60 bg-brand/10" : "border-white/[0.06] hover:border-brand/35"}`}
+            >
+              {content}
+            </button>
+          );
+        })}
       </div>
     </Panel>
   );
@@ -642,16 +692,25 @@ function RunTimeline({ live, onOpen, className = "" }: { live: LiveData | null; 
   );
 }
 
+const demoRisk = [
+  { label: "Tool: delete_path", points: 20 },
+  { label: "Reads in ~/.ssh", points: 15 },
+  { label: "Unreviewed writes", points: 10 },
+];
+
 function RiskPanel({ live, onOpen, className = "" }: { live: LiveData | null; onOpen?: Open; className?: string }) {
+  const score = live ? live.risk.score : 56;
+  const factors = live ? live.risk.factors.slice(0, 3) : demoRisk;
+  const scoreColor = score < 34 ? "text-emerald-400" : score < 67 ? "text-amber-400" : "text-danger";
   return (
-    <Panel title="Risk Score" sample={!!live} className={`scroll-mt-24 ${className}`} id="risk-card">
+    <Panel title="Risk Score" className={`scroll-mt-24 ${className}`} id="risk-card">
       <div className="flex items-end gap-2">
-        <div className="font-mono text-4xl font-semibold text-amber-400">56</div>
+        <div className={`font-mono text-4xl font-semibold ${scoreColor}`}>{score}</div>
         <div className="pb-1 font-mono text-sm text-ink/55">/ 100</div>
       </div>
       <div className="relative mt-5">
         <div className="seg-fill h-2 bg-gradient-to-r from-emerald-400 via-amber-300 to-danger" />
-        <span className="absolute -top-1.5 h-5 w-1.5 -translate-x-1/2 rounded-full bg-black ring-4 ring-brand/20" style={{ left: "56%" }} />
+        <span className="absolute -top-1.5 h-5 w-1.5 -translate-x-1/2 rounded-full bg-black ring-4 ring-brand/20" style={{ left: `${score}%` }} />
         <div className="mt-2 flex justify-between font-mono text-[9.5px] text-ink/55">
           <span>Low (0)</span>
           <span>Critical (100)</span>
@@ -659,10 +718,11 @@ function RiskPanel({ live, onOpen, className = "" }: { live: LiveData | null; on
       </div>
       <div className="mt-5">
         <div className="mb-2 text-xs font-semibold text-ink/55">Top Risk Factors</div>
-        {["Tool: delete_path +20", "Reads in ~/.ssh +15", "Unreviewed writes +10"].map((item) => (
-          <div key={item} className="mb-1.5 flex justify-between gap-2 text-xs text-ink/75">
-            <span>{item.replace(/ \+\d+$/, "")}</span>
-            <span className="font-mono text-danger">{item.match(/\+\d+$/)?.[0]}</span>
+        {factors.length === 0 ? <div className="text-xs text-ink/55">Nothing is adding risk right now.</div> : null}
+        {factors.map(({ label, points }) => (
+          <div key={label} className="mb-1.5 flex justify-between gap-2 text-xs text-ink/75">
+            <span>{label}</span>
+            <span className="font-mono text-danger">+{points}</span>
           </div>
         ))}
       </div>
@@ -860,21 +920,23 @@ function ApprovalDecisionPanel({
   decisionStatus,
   onDecision,
   live,
+  call,
 }: {
   decisionStatus: DecisionStatus;
   onDecision: (status: DecisionStatus) => void;
   live: LiveData | null;
+  call: LiveCall | undefined;
 }) {
-  const call = live?.queue[0];
+  const waiting = (live?.queue.length ?? 0) > 0;
   const idle = live !== null && !call;
   return (
     <Panel title="Decision Console">
       <div className="space-y-3">
         <div className="frame fill-stripes p-4 [--frame-line:rgba(245,158,11,.35)]">
-          <div className="font-mono text-sm font-semibold">{live ? (call ? `Tool Call: ${call.tool}` : "Queue is empty") : "Tool Call: delete_path"}</div>
+          <div className="font-mono text-sm font-semibold">{live ? (call ? `Tool Call: ${call.tool} #${call.id}` : waiting ? "No call selected" : "Queue is empty") : "Tool Call: delete_path"}</div>
           <div className="mt-2 text-xs leading-5 text-ink/60">
             {live
-              ? call ? `${call.agent} is waiting on this call. ${call.reason}.` : "New approval-gated tool calls will appear here."
+              ? call ? `${call.agent} is waiting on this call. ${call.reason}.` : waiting ? "Select a call in the queue to approve, reject or escalate it." : "New approval-gated tool calls will appear here."
               : "DeskAgent wants to delete notes/old-drafts. Deletes need your approval by policy, and anything deleted goes to the trash."}
           </div>
           <div className="mt-3 flex items-center justify-between border border-white/10 bg-raised px-3 py-2">
@@ -917,15 +979,19 @@ function ApprovalDecisionPanel({
 }
 
 function RiskFactorsPanel({ live }: { live: LiveData | null }) {
+  const rows = live
+    ? live.risk.factors.map(({ label, points, detail }) => [label, `+${points}`, detail])
+    : [
+        ["Destructive tool", "+20", "delete_path can remove whole folders."],
+        ["Sensitive folders nearby", "+15", "The agent root contains ~/.ssh and ~/AppData."],
+        ["Unverified output", "+10", "No evaluator pass has completed yet."],
+        ["Policy coverage", "-8", "Approval gate reduces residual risk."],
+      ];
   return (
-    <Panel title="Risk Breakdown" sample={!!live}>
+    <Panel title="Risk Breakdown">
       <div className="space-y-2">
-        {[
-          ["Destructive tool", "+20", "delete_path can remove whole folders."],
-          ["Sensitive folders nearby", "+15", "The agent root contains ~/.ssh and ~/AppData."],
-          ["Unverified output", "+10", "No evaluator pass has completed yet."],
-          ["Policy coverage", "-8", "Approval gate reduces residual risk."],
-        ].map(([label, score, copy]) => (
+        {rows.length === 0 ? <EmptyState>Nothing is adding risk right now.</EmptyState> : null}
+        {rows.map(([label, score, copy]) => (
           <div key={label} className="rounded-xl border border-white/[0.06] bg-raised p-3">
             <div className="flex justify-between text-sm font-semibold">
               <span>{label}</span>

@@ -69,6 +69,9 @@ const TOOLS = Object.entries(CATALOG).map(([name, { description, params }]) => (
   },
 }));
 
+// Risk points for a tool that runs without approval. Asking first cuts them to a fifth.
+const RISK_WEIGHT = { delete: 30, write: 15, custom: 10 };
+
 const AGENT_NAME = "DeskAgent";
 const MAX_TURNS = 12;
 const instructionsFor = (root: string) =>
@@ -205,6 +208,7 @@ export function openDb(path: string) {
       if (!String(error).includes("duplicate column")) throw error;
     }
   }
+  db.exec("CREATE INDEX IF NOT EXISTS open_calls ON tool_calls (created_at) WHERE status IN ('pending', 'escalated')");
   // A run cannot survive a restart: its in-memory loop is gone.
   db.exec("UPDATE runs SET status = 'failed', output = 'Server restarted before the run finished' WHERE status = 'running'");
   db.prepare("DELETE FROM sessions WHERE expires_at < ?").run(new Date().toISOString());
@@ -303,7 +307,8 @@ export function createApp({
     activeRun: db.prepare("SELECT id FROM runs WHERE user_id = ? AND status = 'running' LIMIT 1"),
     runSteps: db.prepare("SELECT id, tool, args, status, reason, created_at FROM tool_calls WHERE run_id = ? ORDER BY id"),
     pendingCount: db.prepare("SELECT COUNT(*) AS n FROM tool_calls WHERE user_id = ? AND status IN ('pending', 'escalated')"),
-    queue: db.prepare("SELECT id, agent, tool, status, reason, created_at FROM tool_calls WHERE user_id = ? AND status IN ('pending', 'escalated') ORDER BY id DESC LIMIT 6"),
+    queue: db.prepare("SELECT id, agent, tool, status, reason, created_at FROM tool_calls WHERE user_id = ? AND status IN ('pending', 'escalated') ORDER BY id DESC LIMIT 50"),
+    staleCalls: db.prepare("SELECT id, user_id FROM tool_calls WHERE status IN ('pending', 'escalated') AND created_at <= ?"),
     statusCounts: db.prepare("SELECT status, COUNT(*) AS n FROM tool_calls WHERE user_id = ? AND created_at >= ? GROUP BY status"),
     auditCount: db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE user_id = ? AND at >= ?"),
     recentAudit: db.prepare(
@@ -418,6 +423,39 @@ export function createApp({
     return verdict;
   }
 
+  // How exposed this account is right now, from its own rules and the calls in the time window. Each factor explains its points.
+  function riskOf(userId: number, stats: Record<string, number>, pending: number) {
+    const factors: Array<{ label: string; points: number; detail: string }> = [];
+    const add = (label: string, points: number, detail: string) => void (points > 0 && factors.push({ label, points, detail }));
+    const rules = policyList(userId);
+    const guards = q.guards.all(userId) as Array<{ path: string; action: Guard }>;
+
+    const critical = rules.filter(({ kind, action }) => kind !== "read" && action !== "block");
+    for (const { tool, kind, action } of critical) {
+      const weight = RISK_WEIGHT[kind as keyof typeof RISK_WEIGHT];
+      if (action === "allow") add(`${tool} runs without approval`, weight, "Set it to Ask first in Guardrails to lower this.");
+      else add(`${tool} is enabled`, Math.ceil(weight / 5), "Every call waits for your approval.");
+    }
+    for (const [path, action] of DEFAULT_GUARDS) {
+      if (action !== "block") continue;
+      const target = locate(path);
+      if (!guards.some((guard) => guard.action === "block" && within(guard.path, target))) add(`${path} is not off-limits`, 15, "Agents can reach this sensitive folder.");
+    }
+    const blocked = stats.blocked ?? 0;
+    const rejected = stats.rejected ?? 0;
+    add("Blocked calls", Math.min(blocked * 2, 20), `${blocked} blocked by your rules in this time range.`);
+    add("Rejected calls", Math.min(rejected * 2, 10), `${rejected} rejected in this time range.`);
+    add("Calls waiting for approval", Math.min(pending * 3, 15), `${pending} not decided yet.`);
+
+    factors.sort((a, b) => b.points - a.points);
+    return {
+      score: Math.min(factors.reduce((sum, { points }) => sum + points, 0), 100),
+      criticalTools: critical.length,
+      incidents: blocked + rejected,
+      factors,
+    };
+  }
+
   // The one path every tool call takes, whether it comes over HTTP or from the desk agent.
   function submit(userId: number, agent: string, toolName: string, args: Json, runId: number | null) {
     const verdict = judge(userId, toolName, args);
@@ -445,16 +483,21 @@ export function createApp({
     });
   }
 
+  // Rejects every call nobody decided in time, whoever submitted it: DeskAgent, or an outside agent that only polls.
+  function expireStale() {
+    const cutoff = new Date(Date.now() - approvalTimeoutMs).toISOString();
+    for (const { id, user_id } of q.staleCalls.all(cutoff) as Array<{ id: number; user_id: number | null }>) {
+      // Calls from before accounts existed belong to no one, so nobody can see or decide them.
+      if (user_id !== null) decide(user_id, id, "rejected", "system", "Approval timed out");
+    }
+  }
+
   // ponytail: polls SQLite every 500ms per waiting call. Fine for a handful of agents; use an event emitter if many wait at once.
   async function waitForDecision(userId: number, id: number) {
-    const deadline = Date.now() + approvalTimeoutMs;
     for (;;) {
+      expireStale();
       const { status } = q.getCall.get(id, userId) as { status: string };
       if (status !== "pending" && status !== "escalated") return status;
-      if (Date.now() > deadline) {
-        decide(userId, id, "rejected", "system", "Approval timed out");
-        return "rejected";
-      }
       await sleep(500);
     }
   }
@@ -642,6 +685,8 @@ export function createApp({
     const who = identify(req);
     if (!who) throw fail(401, "Unauthorized");
     const { userId } = who;
+    // Also here, so a call past its deadline can never be read as pending or approved between two sweeps.
+    expireStale();
     const operatorOnly = () => {
       if (who.role !== "operator") throw fail(403, "Sign in to the console to do this; agent keys can only submit and read tool calls");
     };
@@ -757,13 +802,16 @@ export function createApp({
       const hours = Math.min(Math.max(Number(url.searchParams.get("hours")) || 168, 1), 24 * 365);
       const since = new Date(Date.now() - hours * 3_600_000).toISOString();
       const counts = q.statusCounts.all(userId, since) as Array<{ status: string; n: number }>;
+      const stats = Object.fromEntries(counts.map(({ status, n }) => [status, n]));
+      const pending = (q.pendingCount.get(userId) as { n: number }).n;
       return send(res, 200, {
         hours,
-        pending: (q.pendingCount.get(userId) as { n: number }).n,
+        pending,
         queue: q.queue.all(userId),
         audit: q.recentAudit.all(userId, since),
         auditEvents: (q.auditCount.get(userId, since) as { n: number }).n,
-        stats: Object.fromEntries(counts.map(({ status, n }) => [status, n])),
+        stats,
+        risk: riskOf(userId, stats, pending),
         agents: q.agents.all(userId, since),
         policies: policyList(userId),
         folders: guardList(userId),
@@ -775,13 +823,24 @@ export function createApp({
     throw fail(404, "Not found");
   }
 
-  return createServer((req, res) => {
+  const server = createServer((req, res) => {
     handle(req, res).catch((error) => {
       const status = typeof error.status === "number" ? error.status : 500;
       if (status === 500) console.error(error);
       send(res, status, { error: status === 500 ? "Internal error" : error.message });
     });
   });
+  // On time even when nobody has the console open and the agent has stopped polling.
+  const sweep = setInterval(() => {
+    try {
+      expireStale();
+    } catch (error) {
+      console.error("Could not expire waiting calls:", error);
+    }
+  }, Math.min(approvalTimeoutMs, 5_000));
+  sweep.unref();
+  server.on("close", () => clearInterval(sweep));
+  return server;
 }
 
 if (import.meta.main) {
