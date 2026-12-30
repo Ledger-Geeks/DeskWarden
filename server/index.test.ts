@@ -21,7 +21,7 @@ function makeRoot(t: TestContext) {
   return root;
 }
 
-async function start(t: TestContext, options: { llm?: Llm; openrouterKey?: string; aiDailyLimit?: number; sendOtp?: (to: string, code: string) => Promise<void> } = {}) {
+async function start(t: TestContext, options: { llm?: Llm; openrouterKey?: string; aiDailyLimit?: number; approvalTimeoutMs?: number; sendOtp?: (to: string, code: string) => Promise<void> } = {}) {
   const db = openDb(":memory:");
   const root = makeRoot(t);
   const server = createApp({ db, root, ...options }).listen(0);
@@ -279,4 +279,63 @@ test("accounts from before the file tools get the default rules once", (t) => {
   const tools = (db.prepare("SELECT tool FROM policies ORDER BY tool").all() as Array<{ tool: string }>).map((row) => row.tool);
   assert.deepEqual(tools, ["delete_path", "list_folder", "move_path", "read_file", "search_orders", "write_file"], "old rules are kept");
   assert.equal((db.prepare("SELECT COUNT(*) AS n FROM protected_paths").get() as { n: number }).n, 3, "seeded once, not twice");
+});
+
+test("a call nobody decides is rejected after the timeout, also when it came over the API", async (t) => {
+  const { db, call, account } = await start(t, { approvalTimeoutMs: 400 });
+  const { session, agent } = await account("dana@example.com");
+  const submit = async () => (await call("POST", "/api/tool-calls", agent, { agent: "Script", tool: "write_file", args: { path: "notes/a.txt", content: "hi" } })).body.id as number;
+  const statusOf = (id: number) => (db.prepare("SELECT status FROM tool_calls WHERE id = ?").get(id) as { status: string }).status;
+
+  const waiting = await submit();
+  const escalated = await submit();
+  const approved = await submit();
+  await call("POST", `/api/tool-calls/${escalated}/decision`, session, { decision: "escalated" });
+  await call("POST", `/api/tool-calls/${approved}/decision`, session, { decision: "approved" });
+  assert.equal((await call("GET", `/api/tool-calls/${waiting}`, agent)).body.status, "pending", "not before the timeout");
+
+  // Read the database, not the API: it has to happen even when nobody asks.
+  await until(async () => statusOf(waiting) === "rejected");
+  assert.equal(statusOf(escalated), "rejected");
+  assert.equal(statusOf(approved), "approved", "decided calls are left alone");
+  assert.equal((await call("GET", `/api/tool-calls/${waiting}`, agent)).body.status, "rejected");
+  assert.equal((await call("POST", `/api/tool-calls/${waiting}/decision`, session, { decision: "approved" })).status, 409, "too late to approve");
+
+  const events = db.prepare("SELECT actor, detail FROM audit_log WHERE tool_call_id = ? AND event = 'REJECTED'").all(waiting).map((row) => ({ ...row }));
+  assert.deepEqual(events, [{ actor: "system", detail: "Approval timed out" }], "logged once");
+});
+
+test("the risk score comes from the account's own rules and calls", async (t) => {
+  const { call, account } = await start(t);
+  const dana = await account("dana@example.com");
+  const omar = await account("omar@example.com");
+  const risk = async (who = dana) => (await call("GET", "/api/dashboard", who.session)).body.risk as { score: number; criticalTools: number; incidents: number; factors: Array<{ points: number }> };
+  const sum = (r: { factors: Array<{ points: number }> }) => r.factors.reduce((total, { points }) => total + points, 0);
+
+  const fresh = await risk();
+  assert.deepEqual([fresh.score, fresh.criticalTools, fresh.incidents], [12, 3, 0], "default rules: write, move and delete ask first");
+  assert.equal(fresh.score, sum(fresh), "the factors add up to the score");
+
+  await call("POST", "/api/tool-calls", dana.agent, { agent: "Script", tool: "delete_path", args: { path: "Downloads" } });
+  const afterBlock = await risk();
+  assert.deepEqual([afterBlock.score, afterBlock.incidents], [14, 1]);
+
+  await call("PUT", "/api/policies/delete_path", dana.session, { action: "allow" });
+  assert.equal((await risk()).score, 14 - 6 + 30, "deleting without approval is riskier");
+  await call("DELETE", "/api/folders", dana.session, { path: ".ssh" });
+  assert.equal((await risk()).score, 38 + 15, "so is opening .ssh");
+  for (const tool of ["delete_path", "write_file", "move_path"]) await call("PUT", `/api/policies/${tool}`, dana.session, { action: "block" });
+  assert.deepEqual([(await risk()).score, (await risk()).criticalTools], [2 + 15, 0]);
+
+  for (const tool of ["delete_path", "write_file", "move_path", "a_tool", "b_tool", "c_tool"]) await call("PUT", `/api/policies/${tool}`, dana.session, { action: "allow" });
+  assert.equal((await risk()).score, 100, "never above 100");
+  assert.equal((await risk(omar)).score, 12, "each account has its own score");
+});
+
+test("every waiting call reaches the console, not just the newest few", async (t) => {
+  const { call, account } = await start(t);
+  const { session, agent } = await account("dana@example.com");
+  const ids: number[] = [];
+  for (let i = 0; i < 10; i++) ids.push((await call("POST", "/api/tool-calls", agent, { agent: "Script", tool: "write_file", args: { path: `notes/${i}.txt`, content: "" } })).body.id);
+  assert.deepEqual((await call("GET", "/api/dashboard", session)).body.queue.map((c: { id: number }) => c.id), ids.reverse());
 });

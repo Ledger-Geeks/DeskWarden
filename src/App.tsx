@@ -21,6 +21,7 @@ import type { LucideIcon } from "lucide-react";
 import type { MouseEvent, ReactNode } from "react";
 import { useEffect, useState } from "react";
 import { appUrl, useRoute, type LivePolicy, type RangeLabel } from "./api";
+import { agentCurl } from "./logic";
 import { DashboardPreview } from "./Console";
 import { Aurora, CopyButton, CountUp, LogoMark, Sparkline, StatusChip, stagger, useScrollReveal } from "./ui";
 import { AppShell, AuthPage, PolicyTable } from "./Workspace";
@@ -89,7 +90,7 @@ const quickstart = [
   ["Run", "npm install\nnpm run server   # API on :8787\nnpm run dev      # open the app, create an account"],
   [
     "Connect your own agent",
-    '# Settings -> Generate agent key, then:\ncurl -X POST localhost:8787/api/tool-calls \\\n  -H "authorization: Bearer $AGENT_KEY" \\\n  -d \'{"agent":"MyAgent","tool":"delete_path","args":{"path":"Downloads"}}\'',
+    `# Settings -> Generate agent key, then:\n${agentCurl(window.location.origin)}`,
   ],
 ];
 

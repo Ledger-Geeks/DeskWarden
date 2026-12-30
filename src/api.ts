@@ -9,6 +9,7 @@ export type LivePolicy = { tool: string; action: PolicyAction; kind: "read" | "w
 export type FolderAction = "readonly" | "approve" | "block";
 export type LiveFolder = { path: string; label: string; action: FolderAction };
 export type LiveAgent = { agent: string; calls: number; pending: number; denied: number };
+export type LiveRisk = { score: number; criticalTools: number; incidents: number; factors: Array<{ label: string; points: number; detail: string }> };
 export type LiveData = {
   hours: number;
   pending: number;
@@ -16,6 +17,7 @@ export type LiveData = {
   audit: LiveAudit[];
   auditEvents: number;
   stats: Record<string, number>;
+  risk: LiveRisk;
   agents: LiveAgent[];
   policies: LivePolicy[];
   folders: LiveFolder[];

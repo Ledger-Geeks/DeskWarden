@@ -1,6 +1,8 @@
 node_modules/
 dist/
 
+.env
+.env.*
 !.env.example
 
 *.db
@@ -11,4 +13,5 @@ dist/
 Thumbs.db
 agentops-*.png
 *.runtime-*.log
-config.bat
+
+graphify-out/

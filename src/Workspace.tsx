@@ -42,6 +42,7 @@ import {
   type PolicyAction,
   type RangeLabel,
 } from "./api";
+import { agentCurl } from "./logic";
 import { DashboardPreview } from "./Console";
 import { CopyButton, CountUp, LogoMark, stagger, StatusChip } from "./ui";
 
@@ -929,7 +930,7 @@ function SettingsPage({ account, onAccount }: { account: Account; onAccount: (ac
   }
 
   const envLines = "# .env.local in the project folder\nOPENROUTER_API_KEY=sk-or-...\n\n# then restart the API\nnpm run server";
-  const curl = `curl -X POST 127.0.0.1:8787/api/tool-calls \\\n  -H "authorization: Bearer ${newKey || "$AGENT_KEY"}" \\\n  -d '{"agent":"MyAgent","tool":"delete_path","args":{"path":"Downloads"}}'`;
+  const curl = agentCurl(window.location.origin, newKey || undefined);
 
   return (
     <>

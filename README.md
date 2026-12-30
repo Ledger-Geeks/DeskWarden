@@ -71,7 +71,7 @@ curl -X POST http://127.0.0.1:8787/api/tool-calls \
 # {"id":7,"status":"pending","reason":"Needs your approval"}
 
 curl http://127.0.0.1:8787/api/tool-calls/7 -H "authorization: Bearer $AGENT_KEY"
-# poll until status is "approved" or "rejected"
+# poll until status is "approved" or "rejected" (a call nobody decides is rejected after 10 minutes)
 ```
 
 Agent keys can only submit and read tool calls. They cannot change rules or read the dashboard.
